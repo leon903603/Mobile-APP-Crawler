@@ -18,6 +18,7 @@ def build_outreach_email(
     reply_to: str = DEFAULT_REPLY_TO,
     attachments: Optional[List[Dict[str, str]]] = None,
     attachment_paths: Optional[List[str]] = None,
+    bcc: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Builds the official CMAA cold outreach email payload using the approved
@@ -194,6 +195,12 @@ Website: https://cmaa.solitesterror.com
         "html": html_content,
         "text": text_content,
     }
+
+    if bcc:
+        if isinstance(bcc, str):
+            payload["bcc"] = [bcc]
+        elif isinstance(bcc, (list, tuple)):
+            payload["bcc"] = list(bcc)
 
     if final_attachments:
         payload["attachments"] = final_attachments

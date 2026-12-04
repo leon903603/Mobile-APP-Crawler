@@ -15,6 +15,7 @@ from email_pipeline import (
     get_random_throttle_delay,
     build_outreach_email,
     dispatch_outreach_email,
+    dispatch_smtp2go_email,
     DEFAULT_FROM_EMAIL,
     DEFAULT_REPLY_TO,
     OPT_OUT_STATEMENT,
@@ -65,9 +66,47 @@ def get_weekly_sent_count() -> int:
 
 
 # ──────────────────────────────────────────────
+# Per-store sent counts (today / this calendar week, Asia/Taipei)
+# ──────────────────────────────────────────────
+def get_sent_counts_by_store() -> dict:
+    """Returns {store: (today, this_week)} for status='sent' emails."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT a.store,
+                       COUNT(*) FILTER (WHERE (el.sent_at AT TIME ZONE 'Asia/Taipei')::date
+                                             = (NOW() AT TIME ZONE 'Asia/Taipei')::date),
+                       COUNT(*) FILTER (WHERE date_trunc('week', el.sent_at AT TIME ZONE 'Asia/Taipei')
+                                             = date_trunc('week', NOW() AT TIME ZONE 'Asia/Taipei'))
+                FROM email_log el
+                JOIN scan_reports sr ON sr.id = el.scan_report_id
+                JOIN apps a ON a.id = sr.app_db_id
+                WHERE el.status = 'sent'
+                GROUP BY a.store
+            """)
+            return {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+
+
+def store_quota(store: str | None) -> tuple:
+    """(daily, weekly) own quota for a store from OUTREACH_DAILY_QUOTA_<STORE> /
+    OUTREACH_WEEKLY_QUOTA_<STORE>; (None, None) means it shares the global quota."""
+    suffix = (store or "").strip().upper()
+    def num(name):
+        v = os.environ.get(f"{name}_{suffix}") if suffix else None
+        return int(v) if v not in (None, "") else None
+    return num("OUTREACH_DAILY_QUOTA"), num("OUTREACH_WEEKLY_QUOTA")
+
+
+def enabled_outreach_stores() -> list[str]:
+    """Stores whose reports may be mailed (OUTREACH_STORES, default google_play only)."""
+    return [s.strip() for s in os.environ.get("OUTREACH_STORES", "google_play").split(",") if s.strip()]
+
+
+# ──────────────────────────────────────────────
 # Fetch scan reports ready for emailing from DB
 # ──────────────────────────────────────────────
-def get_pending_report_emails(limit: int = 12, country: str = None) -> list[tuple]:
+def get_pending_report_emails(limit: int = 12, country: str = None,
+                              only_stores: list[str] | None = None) -> list[tuple]:
     """
     Fetch done scan reports ordered by PRIORITY DESC, strictly enforcing:
     1. Permanent Deduplication: That specific app (a.id) has NEVER had a 'sent' email before.
@@ -83,7 +122,7 @@ def get_pending_report_emails(limit: int = 12, country: str = None) -> list[tupl
                     d.email         AS developer_email,
                     a.id            AS app_db_id,
                     a.app_id        AS app_id,
-                    a.app_name      AS app_name,
+                    COALESCE(sr.report_app_name, a.app_name) AS app_name,  -- name on the PDF cover
                     a.store         AS store,
                     sr.id           AS scan_report_id,
                     sr.version      AS version,
@@ -126,6 +165,14 @@ def get_pending_report_emails(limit: int = 12, country: str = None) -> list[tupl
                 query += " AND a.country = %s"
                 params.append(country)
 
+            # Only stores explicitly enabled for outreach. App Store stays off until its
+            # reports have been reviewed: set OUTREACH_STORES=google_play,app_store to enable.
+            stores = enabled_outreach_stores()
+            if only_stores is not None:  # e.g. drop stores whose own quota is used up
+                stores = [s for s in stores if s in only_stores]
+            query += " AND a.store = ANY(%s)"
+            params.append(stores)
+
             query += " ORDER BY sr.priority DESC, sr.id ASC LIMIT %s"
             params.append(limit)
 
@@ -155,7 +202,39 @@ def log_email_result(developer_id: int, email: str, scan_report_id: int, status:
 
 
 # ──────────────────────────────────────────────
-# Send outreach email via Resend API
+# Per-store sender / BCC
+# ──────────────────────────────────────────────
+def sender_for_store(store: str | None) -> dict:
+    """
+    Per-store sender identity. Each value falls back to the global setting, then to the
+    built-in default, so leaving the *_APP_STORE / *_GOOGLE_PLAY variables unset keeps
+    today's behaviour. Example: OUTREACH_FROM_EMAIL_APP_STORE sends iOS mail from its own
+    subdomain; OUTREACH_PROVIDER_APP_STORE=smtp2go sends it through SMTP2GO.
+    """
+    suffix = (store or "").strip().upper()
+    def pick(name: str, default):
+        return (os.environ.get(f"{name}_{suffix}") if suffix else None) or os.environ.get(name) or default
+    provider = pick("OUTREACH_PROVIDER", "resend").strip().lower()
+    return {
+        "provider": provider,
+        "from_email": pick("OUTREACH_FROM_EMAIL", DEFAULT_FROM_EMAIL),
+        "reply_to": pick("OUTREACH_REPLY_TO", DEFAULT_REPLY_TO),
+        "api_key": pick("SMTP2GO_API_KEY" if provider == "smtp2go" else "RESEND_API_KEY", None),
+    }
+
+
+def bcc_for_store(store: str | None) -> str | None:
+    """
+    Per-store BCC (e.g. OUTREACH_BCC_EMAIL_APP_STORE): when set, EVERY mail of that store is
+    copied to it. Unset -> None (no per-store copy).
+    """
+    suffix = (store or "").strip().upper()
+    v = os.environ.get(f"OUTREACH_BCC_EMAIL_{suffix}") if suffix else None
+    return v.strip() if v and v.strip() else None
+
+
+# ──────────────────────────────────────────────
+# Send outreach email via Resend / SMTP2GO
 # ──────────────────────────────────────────────
 def send_outreach_email(
     to_email: str,
@@ -163,12 +242,16 @@ def send_outreach_email(
     app_name: str,
     attachments: list[dict] | None = None,
     attachment_paths: list[str] | None = None,
+    bcc: list[str] | str | None = None,
     dry_run: bool = True,
     api_key: str | None = None,
+    from_email: str | None = None,
+    reply_to: str | None = None,
+    provider: str = "resend",
 ) -> dict:
     """
     Constructs the official outreach payload with responsive HTML & PDF excerpt
-    and dispatches via Resend API.
+    and dispatches via Resend (default) or SMTP2GO.
     """
     payload = build_outreach_email(
         to_email=to_email,
@@ -176,8 +259,12 @@ def send_outreach_email(
         app_name=app_name,
         attachments=attachments,
         attachment_paths=attachment_paths,
+        bcc=bcc,
+        from_email=from_email or DEFAULT_FROM_EMAIL,
+        reply_to=reply_to or DEFAULT_REPLY_TO,
     )
-    return dispatch_outreach_email(
+    dispatcher = dispatch_smtp2go_email if provider == "smtp2go" else dispatch_outreach_email
+    return dispatcher(
         email_payload=payload,
         dry_run=dry_run,
         api_key=api_key,
@@ -270,26 +357,44 @@ def main():
         sys.exit(1)
 
     # 1. Guard check before starting batch (Timezone: Asia/Taipei)
+    # Stores with their own OUTREACH_DAILY_QUOTA_<STORE> are counted separately; all other
+    # stores share --daily-quota / --weekly-quota exactly as before.
     now = datetime.now(TAIPEI_TZ)
-    daily_count = get_daily_sent_count()
-    weekly_count = get_weekly_sent_count()
-    allowed, reason = can_dispatch_email(
-        now=now,
-        daily_sent_count=daily_count,
-        weekly_sent_count=weekly_count,
-        quota_limit=args.daily_quota,
-        weekly_quota_limit=args.weekly_quota,
-        bypass_hours=args.bypass_hours,
-    )
+    enabled_stores = enabled_outreach_stores()
+    own_quota = {s: store_quota(s) for s in enabled_stores if store_quota(s)[0] is not None}
+    store_counts = {s: list(c) for s, c in get_sent_counts_by_store().items()}
+    daily_count = get_daily_sent_count() - sum(store_counts.get(s, [0, 0])[0] for s in own_quota)
+    weekly_count = get_weekly_sent_count() - sum(store_counts.get(s, [0, 0])[1] for s in own_quota)
+
+    def quota_check(store, when):
+        """(allowed, reason) for one store: working hours + its own or the shared quota."""
+        if store in own_quota:
+            d_lim, w_lim = own_quota[store]
+            d, w = store_counts.get(store, [0, 0])
+            return can_dispatch_email(now=when, daily_sent_count=d, weekly_sent_count=w, quota_limit=d_lim,
+                                      weekly_quota_limit=w_lim if w_lim is not None else 10**9,
+                                      bypass_hours=args.bypass_hours)
+        return can_dispatch_email(now=when, daily_sent_count=daily_count, weekly_sent_count=weekly_count,
+                                  quota_limit=args.daily_quota, weekly_quota_limit=args.weekly_quota,
+                                  bypass_hours=args.bypass_hours)
 
     print(f"[i] Pre-dispatch Guard check: Sent today={daily_count}/{args.daily_quota}, week={weekly_count}/{args.weekly_quota}, Time={now.strftime('%Y-%m-%d %H:%M:%S %Z')}")
-    if not allowed:
-        print(f"[!] Dispatch halted by Guard policy: {reason}")
+    for s, (d_lim, w_lim) in own_quota.items():
+        d, w = store_counts.get(s, [0, 0])
+        print(f"    [{s}] own quota: today={d}/{d_lim}, week={w}/{w_lim if w_lim is not None else '-'}")
+    open_stores, reasons = [], []
+    for s in enabled_stores:
+        ok, why = quota_check(s, now)
+        (open_stores.append(s) if ok else reasons.append(f"{s}: {why}"))
+    if not open_stores:
+        print(f"[!] Dispatch halted by Guard policy: {'; '.join(reasons)}")
         return
+    if reasons:
+        print(f"[i] Skipping store(s) this run: {'; '.join(reasons)}")
 
     # 2. Query candidate records with 3x buffer to absorb skipped missing PDFs
     candidate_limit = args.limit * 3
-    rows = get_pending_report_emails(limit=candidate_limit, country=args.country)
+    rows = get_pending_report_emails(limit=candidate_limit, country=args.country, only_stores=open_stores)
     if not rows:
         print("[i] No pending scan reports found to email.")
         return
@@ -302,6 +407,10 @@ def main():
     dispatched_count = 0
     seen_emails: set[str] = set()
     project_root = os.path.dirname(os.path.abspath(__file__))
+    for _st in sorted({r[6] for r in rows if r[6]}):
+        _b = bcc_for_store(_st)
+        if _b:
+            print(f"[i] BCC for {_st}: every mail copied to {_b}")
 
     for idx, row in enumerate(rows, start=1):
         if dispatched_count >= args.limit:
@@ -311,19 +420,19 @@ def main():
         dev_id, dev_name, db_email, app_db_id, app_id, app_name, store, scan_report_id, version, excerpt_path = row
         recipient = args.test_email if args.test_email else db_email
 
-        # Guard re-check for each recipient
+        # Guard re-check for each recipient (per store)
         current_time = datetime.now(TAIPEI_TZ)
-        allowed, reason = can_dispatch_email(
-            now=current_time,
-            daily_sent_count=daily_count,
-            weekly_sent_count=weekly_count,
-            quota_limit=args.daily_quota,
-            weekly_quota_limit=args.weekly_quota,
-            bypass_hours=args.bypass_hours,
-        )
+        allowed, reason = quota_check(store, current_time)
         if not allowed:
-            print(f"[!] Stopping batch dispatch: {reason}")
-            break
+            print(f"\n[SKIP-QUOTA] {store}: {reason}. Skipping App: {app_name}")
+            continue
+
+        # Per-store sender: a store routed to a provider without a key is skipped, NOT logged as
+        # failed (a 'failed' row would put the developer on the 7-day backoff for our own mistake).
+        sender = sender_for_store(store)
+        if not args.dry_run and not (sender["api_key"] or (sender["provider"] == "resend" and api_key)):
+            print(f"\n[SKIP-NO-KEY] {store} uses {sender['provider']} but its API key is not set. Skipping App: {app_name}")
+            continue
 
         # Intra-batch developer deduplication: never email the same developer twice in one run
         if not args.test_email and db_email in seen_emails:
@@ -353,20 +462,34 @@ def main():
 
         attachment_paths = [abs_path]
 
+        # Per-store BCC (OUTREACH_BCC_EMAIL_<STORE>): every mail of that store is copied,
+        # except when the recipient is the BCC address itself (e.g. --test-email to it).
+        store_bcc = bcc_for_store(store)
+        effective_bcc = [store_bcc] if (store_bcc and recipient
+                                        and store_bcc.lower() != recipient.strip().lower()) else None
+
         print(f"\n--- [{dispatched_count + 1}/{args.limit}] Processing App: {app_name} (ID: {app_id}) ---")
         print(f"    Recipient: {recipient} (Dev: {dev_name})")
+        if effective_bcc:
+            print(f"    [BCC NOTIFICATION] Copy directed to: {effective_bcc}")
         print(f"    [ATTACHMENT] Verified 2-page PDF excerpt: {abs_path}")
         if args.test_email:
             print(f"    [TEST MODE] Original Dev Email: {db_email} overridden to {args.test_email}")
 
         try:
+            if sender["from_email"] != DEFAULT_FROM_EMAIL or sender["provider"] != "resend":
+                print(f"    [SENDER] {store}: {sender['from_email']} via {sender['provider']}")
             res = send_outreach_email(
                 to_email=recipient,
                 developer_name=dev_name,
                 app_name=app_name,
                 attachment_paths=attachment_paths,
+                bcc=effective_bcc,
                 dry_run=args.dry_run,
-                api_key=api_key,
+                api_key=sender["api_key"] or (api_key if sender["provider"] == "resend" else None),
+                from_email=sender["from_email"],
+                reply_to=sender["reply_to"],
+                provider=sender["provider"],
             )
 
             if res.get("ok"):
@@ -391,10 +514,26 @@ def main():
                     seen_emails.add(db_email)
 
                 if not args.dry_run and not args.test_email:
-                    daily_count += 1
-                    weekly_count += 1
+                    if store in own_quota:
+                        c = store_counts.setdefault(store, [0, 0])
+                        c[0] += 1
+                        c[1] += 1
+                    else:
+                        daily_count += 1
+                        weekly_count += 1
 
                 dispatched_count += 1
+            elif res.get("account_error"):
+                # Provider refused our key/account (401/403). Every further send through it would
+                # fail the same way, and it is not the developer's fault: stop this store for the
+                # run and do NOT write a 'failed' row (that would start their 7-day backoff).
+                print(f"[!] {sender['provider']} refused the account/key for {store}: {res.get('error')}")
+                print(f"    Stopping {store} for this run; nothing logged against the developer.")
+                open_stores = [s for s in open_stores if s != store]
+                own_quota[store] = (0, 0)  # quota_check() now skips this store
+                if not open_stores:
+                    break
+                continue
             else:
                 err_msg = res.get("error", "Unknown dispatch failure")
                 print(f"[!] Dispatch failed for {recipient}: {err_msg}")

@@ -126,6 +126,14 @@ def create_tables():
                         ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 0;
                 """)
 
+                # iOS pipeline: analysis_mode = 'lite' (FairPlay-encrypted IPA) / 'full' (NULL for Android);
+                # report_app_name freezes the name on the PDF cover and in the mail subject.
+                cur.execute("""
+                    ALTER TABLE scan_reports
+                        ADD COLUMN IF NOT EXISTS analysis_mode   TEXT,
+                        ADD COLUMN IF NOT EXISTS report_app_name TEXT;
+                """)
+
                 cur.execute("""
                     DROP INDEX IF EXISTS idx_scan_reports_queue;
                     CREATE INDEX IF NOT EXISTS idx_scan_reports_priority
